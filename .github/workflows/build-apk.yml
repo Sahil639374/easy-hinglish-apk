@@ -49,20 +49,38 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Accept Android SDK licenses
+      - name: Accept Android SDK licenses and verify SDK 35
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ -d "$SDK_ROOT" ]; then
-            SDKMANAGER_BIN="$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
-            if [ -n "$SDKMANAGER_BIN" ]; then
-              yes | "$SDKMANAGER_BIN" --licenses >/dev/null 2>&1 || true
-              if [ ! -d "$SDK_ROOT/platforms/android-35" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
-                yes | "$SDKMANAGER_BIN" "platforms;android-35" "build-tools;35.0.0" >/dev/null 2>&1 || true
-              fi
-              echo "Android SDK verified at $SDK_ROOT"
-            fi
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error title=Android SDK Missing::Android SDK directory not found at $SDK_ROOT"
+            exit 1
           fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER_BIN="$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | sort | tail -n 1 || true)"
+          if [ -z "$SDKMANAGER_BIN" ]; then
+            echo "::error title=sdkmanager Missing::Could not find sdkmanager inside $SDK_ROOT"
+            exit 1
+          fi
+          chmod +x "$SDKMANAGER_BIN" || true
+
+          set +o pipefail
+          yes | "$SDKMANAGER_BIN" --licenses >/dev/null 2>&1 || true
+          if [ ! -f "$SDK_ROOT/platforms/android-35/android.jar" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            echo "Installing Android SDK 35 platform and build-tools..."
+            yes | "$SDKMANAGER_BIN" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          fi
+          yes | "$SDKMANAGER_BIN" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          if [ ! -f "$SDK_ROOT/platforms/android-35/android.jar" ]; then
+            echo "::error title=Android SDK 35 Missing::android-35 platform failed to install at $SDK_ROOT/platforms/android-35"
+            exit 1
+          fi
+          echo "Android SDK 35 verified at $SDK_ROOT"
 
       - name: Locate or extract Android project
         id: locate_project
@@ -87,20 +105,23 @@ jobs:
           elif [ -f "app/build.gradle.kts" ] && [ -f "settings.gradle.kts" ]; then
             PROJECT_DIR="."
           else
-            echo "ERROR: Could not find Android project (checked Easy-Hinglish*.zip, android-app/, and root app/build.gradle.kts)."
+            echo "::error title=Project Not Found::Could not find Android project (checked Easy-Hinglish*.zip, android-app/, and root app/build.gradle.kts)."
             exit 1
           fi
 
           if [ ! -f "${PROJECT_DIR}/app/build.gradle.kts" ] || [ ! -f "${PROJECT_DIR}/settings.gradle.kts" ]; then
-            echo "ERROR: Invalid Android Gradle layout in ${PROJECT_DIR}."
+            echo "::error title=Invalid Gradle Layout::Missing app/build.gradle.kts or settings.gradle.kts in ${PROJECT_DIR}."
             ls -la "${PROJECT_DIR}" || true
             exit 1
           fi
 
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          printf 'sdk.dir=%s\n' "$SDK_ROOT" > "${PROJECT_DIR}/local.properties"
+
           APK_PATH="${PROJECT_DIR}/app/build/outputs/apk/debug/app-debug.apk"
           echo "project_dir=${PROJECT_DIR}" >> "$GITHUB_OUTPUT"
           echo "apk_path=${APK_PATH}" >> "$GITHUB_OUTPUT"
-          echo "Using Android project directory: ${PROJECT_DIR}"
+          echo "Using Android project directory: ${PROJECT_DIR} (SDK: ${SDK_ROOT})"
 
       - name: Create temporary debug keystore
         env:
@@ -134,8 +155,28 @@ jobs:
         env:
           PROJECT_DIR: ${{ steps.locate_project.outputs.project_dir }}
         run: |
-          set -euo pipefail
-          gradle -p "$PROJECT_DIR" :app:assembleDebug --stacktrace --no-daemon
+          set +e
+          LOG_FILE="${RUNNER_TEMP:-/tmp}/gradle-build.log"
+          gradle -p "$PROJECT_DIR" :app:assembleDebug --stacktrace --no-daemon 2>&1 | tee "$LOG_FILE"
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "::error title=Gradle Build Failed::assembleDebug exited with code $BUILD_STATUS. See Step Summary for exact compiler/AAPT error lines."
+            {
+              echo "## Build Debug APK Failed (Exit Code: $BUILD_STATUS)"
+              echo ""
+              echo "### Key Errors"
+              echo '```text'
+              grep -E '^(e: |ERROR:|FAILURE:|\* What went wrong:|.*:[0-9]+:[0-9]+: error:|Execution failed for task)' "$LOG_FILE" | head -n 40 || true
+              echo '```'
+              echo ""
+              echo "### Last 80 Log Lines"
+              echo '```text'
+              tail -n 80 "$LOG_FILE" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$BUILD_STATUS"
+          fi
 
       - name: Verify debug APK
         env:
